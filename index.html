@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Minecraft Clone</title>
+<style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #87CEEB; font-family: monospace; }
+    #c { display: block; }
+    #crosshair {
+        position: fixed; top: 50%; left: 50%; width: 20px; height: 20px;
+        transform: translate(-50%, -50%); pointer-events: none; z-index: 10;
+    }
+    #crosshair::before, #crosshair::after {
+        content: ''; position: absolute; background: rgba(255,255,255,0.8);
+    }
+    #crosshair::before { left: 9px; top: 0; width: 2px; height: 20px; }
+    #crosshair::after { top: 9px; left: 0; height: 2px; width: 20px; }
+    #hotbar {
+        position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+        display: flex; gap: 4px; padding: 4px; background: rgba(0,0,0,0.4);
+        border-radius: 6px; z-index: 10;
+    }
+    .slot {
+        width: 50px; height: 50px; border: 2px solid #555;
+        display: flex; flex-direction: column; align-items: center; justify-content: center;
+        background: rgba(50,50,50,0.6); border-radius: 4px; color: #fff; font-size: 10px;
+    }
+    .slot.active { border-color: #fff; background: rgba(120,120,120,0.7); }
+    .swatch { width: 26px; height: 26px; border: 1px solid #000; margin-bottom: 2px; }
+    #info {
+        position: fixed; top: 8px; left: 8px; color: #fff; z-index: 10;
+        text-shadow: 1px 1px 2px #000; font-size: 13px; line-height: 1.5;
+    }
+    #overlay {
+        position: fixed; inset: 0; background: rgba(0,0,0,0.7); color: #fff;
+        display: flex; align-items: center; justify-content: center; flex-direction: column;
+        z-index: 20; cursor: pointer; text-align: center;
+    }
+    #overlay h1 { font-size: 42px; margin-bottom: 20px; }
+    #overlay p { font-size: 16px; line-height: 1.8; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="crosshair"></div>
+<div id="info"></div>
+<div id="hotbar"></div>
+<div id="overlay">
+    <h1>Minecraft Clone</h1>
+    <p>
+        Кликни, чтобы начать<br><br>
+        <b>WASD</b> — движение &nbsp; <b>Мышь</b> — обзор<br>
+        <b>Пробел</b> — прыжок &nbsp; <b>F</b> или двойной прыжок — полёт<br>
+        <b>ЛКМ</b> — разрушить &nbsp; <b>ПКМ</b> — поставить<br>
+        <b>Колесо / 1-6</b> — выбор блока &nbsp; <b>Shift</b> — спуск (в полёте)
+    </p>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/simplex-noise@2.4.0/simplex-noise.min.js"></script>
+<script>
+"use strict";
+
+// ======================= КОНСТАНТЫ =======================
+const CHUNK_SIZE = 16;        // ширина чанка (X, Z)
+const WORLD_HEIGHT = 64;      // высота мира
+const SEA_LEVEL = 22;         // уровень моря
+const RENDER_DIST = 4;        // радиус загрузки чанков
+const GRAVITY = 28;
+const JUMP_SPEED = 9;
+
+// Типы блоков
+const B = {
+    AIR: 0, GRASS: 1, DIRT: 2, STONE: 3, SAND: 4,
+    WATER: 5, WOOD: 6, LEAVES: 7, BRICK: 8
+};
+
+// Цвета граней блоков [top, side, bottom]
+const BLOCK_COLORS = {
+    [B.GRASS]:  [0x5BA632, 0x7A5230, 0x7A5230],
+    [B.DIRT]:   [0x7A5230, 0x7A5230, 0x7A5230],
+    [B.STONE]:  [0x888888, 0x888888, 0x888888],
+    [B.SAND]:   [0xE0D49C, 0xE0D49C, 0xE0D49C],
+    [B.WATER]:  [0x3A6EA5, 0x3A6EA5, 0x3A6EA5],
+    [B.WOOD]:   [0x9C7A4A, 0x6B4F2A, 0x9C7A4A],
+    [B.LEAVES]: [0x356B1E, 0x356B1E, 0x356B1E],
+    [B.BRICK]:  [0xA84A38, 0xA84A38, 0xA84A38],
+};
+
+const HOTBAR = [
+    { id: B.GRASS, name: 'Трава' },
+    { id: B.DIRT,  name: 'Земля' },
+    { id: B.WOOD,  name: 'Дерево'},
+    { id: B.STONE, name: 'Камень'},
+    { id: B.BRICK, name: 'Кирпич'},
+    { id: B.WATER, name: 'Вода'  },
+];
+
+const isTransparent = (t) => t === B.AIR || t === B.WATER;
+const isSolid       = (t) => t !== B.AIR && t !== B.WATER;
+
+// ======================= THREE.JS SETUP =======================
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0x87CEEB, RENDER_DIST * CHUNK_SIZE * 0.5, RENDER_DIST * CHUNK_SIZE);
+
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+
+// Освещение
+const ambient = new THREE.AmbientLight(0xffffff, 0.55);
+scene.add(ambient);
+const sun = new THREE.DirectionalLight(0xffffff, 0.9);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.near = 1;
+sun.shadow.camera.far = 200;
+const sd = 60;
+sun.shadow.camera.left = -sd; sun.shadow.camera.right = sd;
+sun.shadow.camera.top = sd; sun.shadow.camera.bottom = -sd;
+scene.add(sun);
+scene.add(sun.target);
+
+// ======================= ГЕНЕРАЦИЯ МИРА =======================
+const noise = new SimplexNoise('minecraft-seed-42');
+const noise2 = new SimplexNoise('minecraft-seed-99');
+
+// Высота поверхности по мировым координатам
+function getHeight(x, z) {
+    let h = 0;
+    h += noise.noise2D(x * 0.012, z * 0.012) * 16;     // крупные холмы
+    h += noise.noise2D(x * 0.04, z * 0.04) * 5;        // мелкие детали
+    h += noise2.noise2D(x * 0.005, z * 0.005) * 10;    // континентальность
+    return Math.floor(SEA_LEVEL + h);
+}
+
+// Дерево? (детерминированное по координатам)
+function treeAt(x, z) {
+    const v = noise2.noise2D(x * 1.7 + 0.3, z * 1.7 + 0.7);
+    return v > 0.94;
+}
+
+// Хранилище чанков: ключ "cx,cz" -> { blocks: Uint8Array, mesh, waterMesh }
+const chunks = new Map();
+const chunkKey = (cx, cz) => cx + ',' + cz;
+
+// Получить блок по мировым координатам (генерация на лету для соседних граней)
+function genBlock(x, y, z) {
+    if (y < 0 || y >= WORLD_HEIGHT) return B.AIR;
+    const h = getHeight(x, z);
+    if (y > h) {
+        return y <= SEA_LEVEL ? B.WATER : B.AIR;
+    }
+    if (y === h) {
+        if (h < SEA_LEVEL + 1) return B.SAND;
+        return B.GRASS;
+    }
+    if (y > h - 4) return B.DIRT;
+    return B.STONE;
+}
+
+// Создание данных чанка с деревьями
+function generateChunkData(cx, cz) {
+    const blocks = new Uint8Array(CHUNK_SIZE * WORLD_HEIGHT * CHUNK_SIZE);
+    const idx = (x, y, z) => (y * CHUNK_SIZE + z) * CHUNK_SIZE + x;
+
+    for (let x = 0; x < CHUNK_SIZE; x++) {
+        for (let z = 0; z < CHUNK_SIZE; z++) {
+            const wx = cx * CHUNK_SIZE + x;
+            const wz = cz * CHUNK_SIZE + z;
+            const h = getHeight(wx, wz);
+            for (let y = 0; y < WORLD_HEIGHT; y++) {
+                blocks[idx(x, y, z)] = genBlock(wx, y, wz);
+            }
+            // Деревья на траве
+            if (treeAt(wx, wz) && h >= SEA_LEVEL + 1 && h < WORLD_HEIGHT - 8) {
+                const th = 4 + (Math.abs(Math.floor(noise.noise2D(wx, wz) * 3)) % 3);
+                for (let i = 1; i <= th; i++) {
+                    if (h + i < WORLD_HEIGHT) blocks[idx(x, h + i, z)] = B.WOOD;
+                }
+                // листва (хранится в этом же чанке, выходы за чанк игнорируем для простоты ствола)
+                const top = h + th;
+                for (let dy = -1; dy <= 2; dy++) {
+                    const r = dy >= 1 ? 1 : 2;
+                    for (let dx = -r; dx <= r; dx++) {
+                        for (let dz = -r; dz <= r; dz++) {
+                            const lx = x + dx, lz = z + dz, ly = top + dy;
+                            if (lx < 0 || lx >= CHUNK_SIZE || lz < 0 || lz >= CHUNK_SIZE) continue;
+                            if (ly < 0 || ly >= WORLD_HEIGHT) continue;
+                            if (dx === 0 && dz === 0 && dy < 0) continue;
+                            if (Math.abs(dx) === r && Math.abs(dz) === r && dy >= 1) continue;
+                            if (blocks[idx(lx, ly, lz)] === B.AIR)
+                                blocks[idx(lx, ly, lz)] = B.LEAVES;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return blocks;
+}
+
+function getChunk(cx, cz) {
+    return chunks.get(chunkKey(cx, cz));
+}
+
+// Глобальное получение блока (с учётом изменений игрока)
+function getBlock(x, y, z) {
+    if (y < 0 || y >= WORLD_HEIGHT) return B.AIR;
+    const cx = Math.floor(x / CHUNK_SIZE);
+    const cz = Math.floor(z / CHUNK_SIZE);
+    const ch = getChunk(cx, cz);
+    if (!ch) return genBlock(x, y, z); // не загружено — используем процедурное
+    const lx = ((x % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+    const lz = ((z % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+    return ch.blocks[(y * CHUNK_SIZE + lz) * CHUNK_SIZE + lx];
+}
+
+function setBlock(x, y, z, type) {
+    if (y < 0 || y >= WORLD_HEIGHT) return;
+    const cx = Math.floor(x / CHUNK_SIZE);
+    const cz = Math.floor(z / CHUNK_SIZE);
+    const ch = getChunk(cx, cz);
+    if (!ch) return;
+    const lx = ((x % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+    const lz = ((z % CHUNK_SIZE) + CHUNK_SIZE) % CHUNK_SIZE;
+    ch.blocks[(y * CHUNK_SIZE + lz) * CHUNK_SIZE + lx] = type;
+    rebuildChunk(cx, cz);
+    // Перестройка соседей если на границе
+    if (lx === 0) rebuildChunk(cx - 1, cz);
+    if (lx === CHUNK_SIZE - 1) rebuildChunk(cx + 1, cz);
+    if (lz === 0) rebuildChunk(cx, cz - 1);
+    if (lz === CHUNK_SIZE - 1) rebuildChunk(cx, cz + 1);
+}
+
+// ======================= ПОСТРОЕНИЕ MESH ЧАНКА =======================
+// Грани: dir, нормаль, угловые смещения вершин
+const FACES = [
+    { dir: [ 1, 0, 0], corners: [[1,0,0],[1,1,0],[1,1,1],[1,0,1]] }, // +X
+    { dir: [-1, 0, 0], corners: [[0,0,1],[0,1,1],[0,1,0],[0,0,0]] }, // -X
+    { dir: [ 0, 1, 0], corners: [[0,1,1],[1,1,1],[1,1,0],[0,1,0]] }, // +Y top
+    { dir: [ 0,-1, 0], corners: [[0,0,0],[1,0,0],[1,0,1],[0,0,1]] }, // -Y bottom
+    { dir: [ 0, 0, 1], corners: [[1,0,1],[1,1,1],[0,1,1],[0,0,1]] }, // +Z
+    { dir: [ 0, 0,-1], corners: [[0,0,0],[0,1,0],[1,1,0],[1,0,0]] }, // -Z
+];
+
+function faceColorFor(type, faceIndex) {
+    const c = BLOCK_COLORS[type];
+    if (!c) return 0xffffff;
+    if (faceIndex === 2) return c[0];      // top
+    if (faceIndex === 3) return c[2];      // bottom
+    return c[1];                            // side
+}
+
+function buildChunkMesh(cx, cz) {
+    const ch = getChunk(cx, cz);
+    const blocks = ch.blocks;
+    const idx = (x, y, z) => (y * CHUNK_SIZE + z) * CHUNK_SIZE + x;
+
+    const positions = [], normals = [], colors = [], indices = [];
+    const wPositions = [], wNormals = [], wColors = [], wIndices = [];
+    let vi = 0, wvi = 0;
+
+    const baseX = cx * CHUNK_SIZE, baseZ = cz * CHUNK_SIZE;
+
+    for (let x = 0; x < CHUNK_SIZE; x++) {
+        for (let y = 0; y < WORLD_HEIGHT; y++) {
+            for (let z = 0; z < CHUNK_SIZE; z++) {
+                const type = blocks[idx(x, y, z)];
+                if (type === B.AIR) continue;
+
+                const isWater = type === B.WATER;
+
+                for (let f = 0; f < 6; f++) {
+                    const dir = FACES[f].dir;
+                    const nx = x + dir[0], ny = y + dir[1], nz = z + dir[2];
+                    // соседний блок (мировые коорды для границ)
+                    const neighbor = getBlock(baseX + x + dir[0], y + dir[1], baseZ + z + dir[2]);
+
+                    // Логика отрисовки грани
+                    if (isWater) {
+                        // только верхняя грань воды и грани к воздуху
+                        if (neighbor === B.WATER) continue;
+                        if (neighbor !== B.AIR) continue;
+                    } else {
+                        // твёрдый блок: рисуем грань если сосед прозрачный
+                        if (isSolid(neighbor)) continue;
+                    }
+
+                    const col = new THREE.Color(faceColorFor(type, f));
+                    // лёгкое затенение боковых граней для объёма
+                    let shade = 1.0;
+                    if (f === 3) shade = 0.55;          // bottom
+                    else if (f !== 2) shade = 0.8;       // sides
+
+                    const corners = FACES[f].corners;
+                    if (isWater) {
+                        for (let k = 0; k < 4; k++) {
+                            const c = corners[k];
+                            // вода чуть ниже полного блока
+                            const wy = c[1] === 1 ? 0.85 : c[1];
+                            wPositions.push(x + c[0], y + wy, z + c[2]);
+                            wNormals.push(dir[0], dir[1], dir[2]);
+                            wColors.push(col.r * shade, col.g * shade, col.b * shade);
+                        }
+                        wIndices.push(wvi, wvi+1, wvi+2, wvi, wvi+2, wvi+3);
+                        wvi += 4;
+                    } else {
+                        for (let k = 0; k < 4; k++) {
+                            const c = corners[k];
+                            positions.push(x + c[0], y + c[1], z + c[2]);
+                            normals.push(dir[0], dir[1], dir[2]);
+                            colors.push(col.r * shade, col.g * shade, col.b * shade);
+                        }
+                        indices.push(vi, vi+1, vi+2, vi, vi+2, vi+3);
+                        vi += 4;
+                    }
+                }
+            }
+        }
+    }
+
+    // Твёрдый меш
+    if (ch.mesh) { scene.remove(ch.mesh); ch.mesh.geometry.dispose(); }
+    if (positions.length) {
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+        geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+        geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+        geo.setIndex(indices);
+        const mat = new THREE.MeshLambertMaterial({ vertexColors: true });
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.position.set(baseX, 0, baseZ);
+        mesh.castShadow = true; mesh.receiveShadow = true;
+        scene.add(mesh);
+        ch.mesh = mesh;
+    } else {
+        ch.mesh = null;
+    }
+
+    // Меш воды
+    if (ch.waterMesh) { scene.remove(ch.waterMesh); ch.waterMesh.geometry.dispose(); }
+    if (wPositions.length) {
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(wPositions, 3));
+        geo.setAttribute('normal', new THREE.Float32BufferAttribute(wNormals, 3));
+        geo.setAttribute('color', new THREE.Float32BufferAttribute(wColors, 3));
+        geo.setIndex(wIndices);
+        const mat = new THREE.MeshLambertMaterial({
+            vertexColors: true, transparent: true, opacity: 0.7,
+            side: THREE.DoubleSide
+        });
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.position.set(baseX, 0, baseZ);
+        scene.add(mesh);
+        ch.waterMesh = mesh;
+    } else {
+        ch.waterMesh = null;
+    }
+}
+
+function rebuildChunk(cx, cz) {
+    if (getChunk(cx, cz)) buildChunkMesh(cx, cz);
+}
+
+function loadChunk(cx, cz) {
+    const key = chunkKey(cx, cz);
+    if (chunks.has(key)) return;
+    chunks.set(key, { blocks: generateChunkData(cx, cz), mesh: null, waterMesh: null });
+    buildChunkMesh(cx, cz);
+}
+
+function unloadChunk(cx, cz) {
+    const key = chunkKey(cx, cz);
+    const ch = chunks.get(key);
+    if (!ch) return;
+    if (ch.mesh) { scene.remove(ch.mesh); ch.mesh.geometry.dispose(); ch.mesh.material.dispose(); }
+    if (ch.waterMesh) { scene.remove(ch.waterMesh); ch.waterMesh.geometry.dispose(); ch.waterMesh.material.dispose(); }
+    chunks.delete(key);
+}
+
+let lastChunkX = null, lastChunkZ = null;
+function updateChunks() {
+    const pcx = Math.floor(player.pos.x / CHUNK_SIZE);
+    const pcz = Math.floor(player.pos.z / CHUNK_SIZE);
+    if (pcx === lastChunkX && pcz === lastChunkZ) return;
+    lastChunkX = pcx; lastChunkZ = pcz;
+
+    // загрузка
+    for (let dx = -RENDER_DIST; dx <= RENDER_DIST; dx++) {
+        for (let dz = -RENDER_DIST; dz <= RENDER_DIST; dz++) {
+            if (dx*dx + dz*dz <= RENDER_DIST*RENDER_DIST + 1)
+                loadChunk(pcx + dx, pcz + dz);
+        }
+    }
+    // выгрузка
+    for (const key of chunks.keys()) {
+        const [cx, cz] = key.split(',').map(Number);
+        if (Math.abs(cx - pcx) > RENDER_DIST + 1 || Math.abs(cz - pcz) > RENDER_DIST + 1)
+            unloadChunk(cx, cz);
+    }
+}
+
+// ======================= ИГРОК И ФИЗИКА =======================
+const player = {
+    pos: new THREE.Vector3(8, WORLD_HEIGHT, 8),
+    vel: new THREE.Vector3(0, 0, 0),
+    width: 0.6, height: 1.8, eye: 1.6,
+    onGround: false, flying: false,
+    yaw: 0, pitch: 0
+};
+
+// Найти стартовую высоту
+function spaw
